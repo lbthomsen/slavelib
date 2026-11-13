@@ -1,0 +1,285 @@
+/*
+ * Host test for the slave core and the I2C protocol layer.
+ * Simulates an I2C master by calling the slave_i2c_on_xx() hooks.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "slave.h"
+#include "slave_i2c.h"
+
+static int failures;
+
+#define CHECK(c) do { \
+    if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } \
+} while (0)
+
+/* --- register map ------------------------------------------------------ */
+
+static const uint8_t who_am_i = 0x5a;
+static uint16_t version = 0x0102;
+static uint8_t ctrl;
+static uint32_t counter = 0x11223344;
+static uint8_t memory[64];
+static uint8_t fifo_next;
+
+static int ctrl_notified;
+static uint16_t mem_notify_off, mem_notify_len;
+static int mem_notified;
+
+static void ctrl_written(slave_t *s, const slave_reg_t *reg, uint16_t off, uint16_t len)
+{
+    (void)s; (void)reg; (void)off; (void)len;
+    ++ctrl_notified;
+}
+
+static void mem_written(slave_t *s, const slave_reg_t *reg, uint16_t off, uint16_t len)
+{
+    (void)s; (void)reg;
+    mem_notify_off = off;
+    mem_notify_len = len;
+    ++mem_notified;
+}
+
+static int fifo_read(slave_t *s, const slave_reg_t *reg, uint16_t off, uint8_t *buf, uint16_t len)
+{
+    (void)s; (void)reg; (void)off;
+    for (uint16_t i = 0; i < len; ++i) {
+        buf[i] = fifo_next++;
+    }
+    return 0;
+}
+
+static uint8_t big_store[40];
+
+static int big_read(slave_t *s, const slave_reg_t *reg, uint16_t off, uint8_t *buf, uint16_t len)
+{
+    (void)s; (void)reg;
+    memcpy(buf, &big_store[off], len);
+    return 0;
+}
+
+static int big_write(slave_t *s, const slave_reg_t *reg, uint16_t off, const uint8_t *buf, uint16_t len)
+{
+    (void)s; (void)reg;
+    memcpy(&big_store[off], buf, len);
+    return 0;
+}
+
+static const slave_reg_t map16[] = {
+    SLAVE_REG_VAR(0x0000, who_am_i, SLAVE_RO),
+    SLAVE_REG_VAR(0x0001, version, SLAVE_RO | SLAVE_BE),
+    SLAVE_REG_VAR_NOTIFY(0x0010, ctrl, SLAVE_RW, ctrl_written),
+    SLAVE_REG_VAR(0x0020, counter, SLAVE_RW),
+    SLAVE_REG_FN(0x0030, 1, fifo_read, NULL, SLAVE_RO | SLAVE_NOINC),
+    SLAVE_REG_FN(0x0040, sizeof(big_store), big_read, big_write, SLAVE_RW),
+    SLAVE_REG_MEM(0x1000, memory, SLAVE_RW, mem_written),
+};
+
+static uint8_t shadow[16];
+
+/* --- simulated master --------------------------------------------------- */
+
+static slave_t core;
+static slave_i2c_t i2c;
+
+static void send_reg(uint16_t reg)
+{
+    slave_i2c_on_start(&i2c, false);
+    if (core.cfg->addr_width == 2) {
+        slave_i2c_on_rx(&i2c, (uint8_t)(reg >> 8));
+    }
+    slave_i2c_on_rx(&i2c, (uint8_t)reg);
+}
+
+static void mem_write(uint16_t reg, const uint8_t *data, uint16_t n)
+{
+    send_reg(reg);
+    for (uint16_t i = 0; i < n; ++i) {
+        slave_i2c_on_rx(&i2c, data[i]);
+    }
+    slave_i2c_on_stop(&i2c, 0);
+}
+
+/* Read with prefetch like real hardware: one extra byte fetched, unsent. */
+static void mem_read(uint16_t reg, uint8_t *data, uint16_t n)
+{
+    send_reg(reg);
+    slave_i2c_on_start(&i2c, true);
+    for (uint16_t i = 0; i < n; ++i) {
+        data[i] = slave_i2c_on_tx(&i2c);
+    }
+    (void)slave_i2c_on_tx(&i2c);    /* prefetched, never sent */
+    slave_i2c_on_stop(&i2c, 1);
+}
+
+static void cur_read(uint8_t *data, uint16_t n)
+{
+    slave_i2c_on_start(&i2c, true);
+    for (uint16_t i = 0; i < n; ++i) {
+        data[i] = slave_i2c_on_tx(&i2c);
+    }
+    (void)slave_i2c_on_tx(&i2c);
+    slave_i2c_on_stop(&i2c, 1);
+}
+
+/* --- tests -------------------------------------------------------------- */
+
+static void test_init_checks(void)
+{
+    static const slave_reg_t unsorted[] = {
+        SLAVE_REG_VAR(0x10, ctrl, SLAVE_RW),
+        SLAVE_REG_VAR(0x00, ctrl, SLAVE_RW),
+    };
+    static const slave_reg_t overlap[] = {
+        SLAVE_REG_VAR(0x00, counter, SLAVE_RW),
+        SLAVE_REG_VAR(0x03, ctrl, SLAVE_RW),
+    };
+    static const slave_reg_t too_far[] = {
+        SLAVE_REG_VAR(0xfe, counter, SLAVE_RW),
+    };
+    static const slave_reg_t too_big[] = {
+        SLAVE_REG_VAR(0x00, big_store, SLAVE_RW),   /* 40 > shadow 16 */
+    };
+    slave_t s;
+    slave_config_t c = { .addr_width = 1, .shadow = shadow, .shadow_size = sizeof(shadow) };
+
+    c.regs = unsorted; c.reg_count = 2;
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_ORDER);
+    c.regs = overlap; c.reg_count = 2;
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_ORDER);
+    c.regs = too_far; c.reg_count = 1;
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_SIZE);
+    c.regs = too_big; c.reg_count = 1;
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_SIZE);
+    c.regs = map16; c.reg_count = sizeof(map16) / sizeof(map16[0]);
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_SIZE);    /* 0x1000 + 64 > 8 bit */
+}
+
+static void test_map16(void)
+{
+    static const slave_config_t cfg = {
+        .regs = map16,
+        .reg_count = sizeof(map16) / sizeof(map16[0]),
+        .addr_width = 2,
+        .fill = 0xee,
+        .shadow = shadow,
+        .shadow_size = sizeof(shadow),
+    };
+    uint8_t buf[64];
+
+    CHECK(slave_init(&core, &cfg) == SLAVE_OK);
+    slave_i2c_init(&i2c, &core);
+
+    /* burst across registers, big endian version */
+    mem_read(0x0000, buf, 3);
+    CHECK(buf[0] == 0x5a && buf[1] == 0x01 && buf[2] == 0x02);
+
+    /* prefetch rewind: plain read continues right after the last sent byte */
+    mem_read(0x0000, buf, 1);
+    cur_read(buf, 2);
+    CHECK(buf[0] == 0x01 && buf[1] == 0x02);
+
+    /* write + notify */
+    uint8_t v = 0x7f;
+    mem_write(0x0010, &v, 1);
+    CHECK(ctrl == 0x7f && ctrl_notified == 1);
+
+    /* read only register is not written */
+    v = 0;
+    uint32_t e = slave_errors(&core);
+    mem_write(0x0000, &v, 1);
+    CHECK(slave_errors(&core) == e + 1);
+
+    /* gap reads give fill */
+    mem_read(0x0011, buf, 2);
+    CHECK(buf[0] == 0xee && buf[1] == 0xee);
+
+    /* little endian 32 bit, written fully, committed once at the end */
+    uint8_t c4[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
+    mem_write(0x0020, c4, 4);
+    CHECK(counter == 0xddccbbaa);
+
+    /* partial write into the middle of a register */
+    v = 0x99;
+    mem_write(0x0022, &v, 1);
+    CHECK(counter == 0xdd99bbaa);
+
+    /* fifo: address does not advance, unsent prefetched byte is kept */
+    fifo_next = 0;
+    mem_read(0x0030, buf, 3);
+    CHECK(buf[0] == 0 && buf[1] == 1 && buf[2] == 2);
+    mem_read(0x0030, buf, 2);
+    CHECK(buf[0] == 3 && buf[1] == 4);
+
+    /* function register larger than shadow: handled in chunks */
+    for (unsigned i = 0; i < sizeof(big_store); ++i) {
+        buf[i] = (uint8_t)(i + 1);
+    }
+    mem_write(0x0040, buf, sizeof(big_store));
+    CHECK(memcmp(big_store, buf, sizeof(big_store)) == 0);
+    memset(buf, 0, sizeof(buf));
+    mem_read(0x0045, buf, 30);
+    CHECK(buf[0] == 6 && buf[29] == 35);
+
+    /* memory region */
+    for (unsigned i = 0; i < 20; ++i) {
+        buf[i] = (uint8_t)(0xa0 + i);
+    }
+    mem_notified = 0;
+    mem_write(0x1005, buf, 20);
+    CHECK(memory[5] == 0xa0 && memory[24] == 0xb3 && memory[25] == 0);
+    CHECK(mem_notified == 1 && mem_notify_off == 5 && mem_notify_len == 20);
+    memset(buf, 0, sizeof(buf));
+    mem_read(0x1004, buf, 22);
+    CHECK(buf[0] == 0 && buf[1] == 0xa0 && buf[20] == 0xb3 && buf[21] == 0);
+
+    /* run off the end of the region into unmapped space */
+    mem_read(0x103e, buf, 4);
+    CHECK(buf[2] == 0xee && buf[3] == 0xee);
+
+    /* repeated start after data write commits the write */
+    send_reg(0x0010);
+    slave_i2c_on_rx(&i2c, 0x42);
+    slave_i2c_on_start(&i2c, false);
+    CHECK(ctrl == 0x42);
+    slave_i2c_on_stop(&i2c, 0);
+
+    /* bus error drops a pending register write */
+    send_reg(0x0020);
+    slave_i2c_on_rx(&i2c, 0x00);
+    slave_i2c_on_error(&i2c);
+    CHECK(counter == 0xdd99bbaa);
+}
+
+static uint8_t regs8[256];
+
+static void test_map8(void)
+{
+    static const slave_reg_t map8[] = {
+        SLAVE_REG_MEM(0x00, regs8, SLAVE_RW, NULL),
+    };
+    static const slave_config_t cfg = {
+        .regs = map8, .reg_count = 1, .addr_width = 1,
+    };
+    uint8_t buf[4] = { 1, 2, 3, 4 };
+
+    CHECK(slave_init(&core, &cfg) == SLAVE_OK);
+    slave_i2c_init(&i2c, &core);
+
+    /* 8 bit address wraps at 0xff */
+    mem_write(0xfe, buf, 4);
+    CHECK(regs8[0xfe] == 1 && regs8[0xff] == 2 && regs8[0x00] == 3 && regs8[0x01] == 4);
+    memset(buf, 0, sizeof(buf));
+    mem_read(0xff, buf, 2);
+    CHECK(buf[0] == 2 && buf[1] == 3);
+}
+
+int main(void)
+{
+    test_init_checks();
+    test_map16();
+    test_map8();
+    printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
+    return failures ? 1 : 0;
+}
