@@ -62,10 +62,20 @@ UART_HandleTypeDef huart1;
 static const uint8_t reg_who_am_i = 0x5a;
 static uint16_t reg_version = 0x0102;
 static uint8_t reg_ctrl;
+static uint32_t reg_le32;
+static uint32_t reg_be32;
 static uint8_t reg_memory[256];
 
 static volatile uint32_t ctrl_writes;
 static volatile uint32_t memory_writes;
+static volatile uint16_t memory_write_off, memory_write_len;
+
+static volatile uint8_t fifo_out_next;  /* next byte the read fifo hands out */
+static uint8_t fifo_in[16];             /* bytes written to the write fifo */
+static volatile uint8_t fifo_in_count;
+
+static uint8_t cmd_value[4];
+static volatile uint32_t cmd_calls;
 
 static slave_t slave;
 static slave_i2c_t slave_i2c;
@@ -83,6 +93,7 @@ static void MX_RNG_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_I2C4_Init(void);
 /* USER CODE BEGIN PFP */
+static void i2c_scan(I2C_HandleTypeDef *hi2c);
 static void master_test(void);
 /* USER CODE END PFP */
 
@@ -96,6 +107,8 @@ static void ctrl_written(slave_t *s, const slave_reg_t *reg, uint16_t offset, ui
 
 static void memory_written(slave_t *s, const slave_reg_t *reg, uint16_t offset, uint16_t len)
 {
+    memory_write_off = offset;
+    memory_write_len = len;
     ++memory_writes;
 }
 
@@ -106,24 +119,55 @@ static int uptime_read(slave_t *s, const slave_reg_t *reg, uint16_t offset, uint
     return 0;
 }
 
+/* read fifo: hands out an incrementing counter, one byte per read */
+static int fifo_out_read(slave_t *s, const slave_reg_t *reg, uint16_t offset, uint8_t *buf, uint16_t len)
+{
+    for (uint16_t i = 0; i < len; ++i) {
+        buf[i] = fifo_out_next++;
+    }
+    return 0;
+}
+
+/* write fifo: collects every byte written */
+static int fifo_in_write(slave_t *s, const slave_reg_t *reg, uint16_t offset, const uint8_t *buf, uint16_t len)
+{
+    for (uint16_t i = 0; i < len && fifo_in_count < sizeof(fifo_in); ++i) {
+        fifo_in[fifo_in_count++] = buf[i];
+    }
+    return 0;
+}
+
+/* write only command register */
+static int cmd_write(slave_t *s, const slave_reg_t *reg, uint16_t offset, const uint8_t *buf, uint16_t len)
+{
+    memcpy(&cmd_value[offset], buf, len);
+    ++cmd_calls;
+    return 0;
+}
+
 static const slave_reg_t slave_map[] = {
-SLAVE_REG_VAR(0x0000, reg_who_am_i, SLAVE_RO),
-SLAVE_REG_VAR(0x0001, reg_version, SLAVE_RO | SLAVE_BE),
-SLAVE_REG_VAR_NOTIFY(0x0010, reg_ctrl, SLAVE_RW, ctrl_written),
-SLAVE_REG_FN(0x0020, 4, uptime_read, NULL, SLAVE_RO),
-SLAVE_REG_MEM(0x1000, reg_memory, SLAVE_RW, memory_written),
+    SLAVE_REG_VAR(0x0000, reg_who_am_i, SLAVE_RO),
+    SLAVE_REG_VAR(0x0001, reg_version, SLAVE_RO | SLAVE_BE),
+    SLAVE_REG_VAR_NOTIFY(0x0010, reg_ctrl, SLAVE_RW, ctrl_written),
+    SLAVE_REG_FN(0x0020, 4, uptime_read, NULL, SLAVE_RO),
+    SLAVE_REG_FN(0x0030, 1, fifo_out_read, NULL, SLAVE_RO | SLAVE_NOINC),
+    SLAVE_REG_FN(0x0040, 1, NULL, fifo_in_write, SLAVE_WO | SLAVE_NOINC),
+    SLAVE_REG_FN(0x0050, 4, NULL, cmd_write, SLAVE_WO),
+    SLAVE_REG_VAR(0x0060, reg_le32, SLAVE_RW),
+    SLAVE_REG_VAR(0x0064, reg_be32, SLAVE_RW | SLAVE_BE),
+    SLAVE_REG_MEM(0x1000, reg_memory, SLAVE_RW, memory_written),
 };
 
 static const slave_config_t slave_config = {
-        .regs = slave_map,
-        .reg_count = sizeof(slave_map) / sizeof(slave_map[0]),
-        .addr_width = 2,
-        .fill = 0xff,
-        .shadow = slave_shadow,
-        .shadow_size = sizeof(slave_shadow),
-        .lock = slave_port_i2c_lock,
-        .unlock = slave_port_i2c_unlock,
-        .ctx = &slave_port,
+    .regs = slave_map,
+    .reg_count = sizeof(slave_map) / sizeof(slave_map[0]),
+    .addr_width = 2,
+    .fill = 0xff,
+    .shadow = slave_shadow,
+    .shadow_size = sizeof(slave_shadow),
+    .lock = slave_port_i2c_lock,
+    .unlock = slave_port_i2c_unlock,
+    .ctx = &slave_port,
 };
 
 /* USER CODE END 0 */
@@ -183,6 +227,8 @@ int main(void)
         printf("slave_port_i2c_start failed\n");
         Error_Handler();
     }
+
+    i2c_scan(&hi2c1);
 
     /* USER CODE END 2 */
 
@@ -507,6 +553,35 @@ int __io_putchar(int ch) {
 }
 
 /*
+ * Scan the bus and print an i2cdetect style map, 16 addresses per line:
+ * "--" no answer, address in hex if a device ACKs, blank for the
+ * reserved addresses 0x00-0x07 and 0x78-0x7f that are not probed.
+ */
+static void i2c_scan(I2C_HandleTypeDef *hi2c)
+{
+    unsigned found = 0;
+
+    printf("i2c scan:\n   ");
+    for (unsigned col = 0; col < 16; ++col) {
+        printf("  %x", col);
+    }
+    for (unsigned addr = 0; addr < 0x80; ++addr) {
+        if (addr % 16 == 0) {
+            printf("\n%02x:", addr);
+        }
+        if (addr < 0x08 || addr > 0x77) {
+            printf("   ");
+        } else if (HAL_I2C_IsDeviceReady(hi2c, (uint16_t) (addr << 1), 1, 2) == HAL_OK) {
+            printf(" %02x", addr);
+            ++found;
+        } else {
+            printf(" --");
+        }
+    }
+    printf("\n%u device%s found\n", found, found == 1 ? "" : "s");
+}
+
+/*
  * I2C1 as master, talking to the I2C4 slave through the wire loop.
  */
 static HAL_StatusTypeDef mem_read(uint16_t reg, uint8_t *buf, uint16_t len)
@@ -519,55 +594,260 @@ static HAL_StatusTypeDef mem_write(uint16_t reg, uint8_t *buf, uint16_t len)
     return HAL_I2C_Mem_Write(&hi2c1, SLAVE_ADDR << 1, reg, I2C_MEMADD_SIZE_16BIT, buf, len, 100);
 }
 
-static void master_test(void)
+/* plain read, no register address: continues at the slave's pointer */
+static HAL_StatusTypeDef cur_read(uint8_t *buf, uint16_t len)
 {
-    static uint8_t run;
-    uint8_t buf[32], data[32];
-    int ok = 1;
+    return HAL_I2C_Master_Receive(&hi2c1, SLAVE_ADDR << 1, buf, len, 100);
+}
 
-    ++run;
-
-    /* burst over who_am_i and big endian version */
-    if (mem_read(0x0000, buf, 3) != HAL_OK) {
-        printf("test: no answer from slave 0x%02x\n", SLAVE_ADDR);
-        return;
-    }
-    if (buf[0] != 0x5a || buf[1] != 0x01 || buf[2] != 0x02) {
-        printf("test: id/version %02x %02x %02x\n", buf[0], buf[1], buf[2]);
-        ok = 0;
-    }
-
-    /* write ctrl and read it back */
-    buf[0] = run;
-    mem_write(0x0010, buf, 1);
-    buf[0] = 0;
-    mem_read(0x0010, buf, 1);
-    if (buf[0] != run || reg_ctrl != run) {
-        printf("test: ctrl %02x expected %02x\n", buf[0], run);
-        ok = 0;
-    }
-
-    /* uptime function register */
-    uint32_t uptime = 0;
-    mem_read(0x0020, (uint8_t*) &uptime, 4);
-
-    /* memory region: random block at a random offset */
-    uint16_t offset = (uint16_t) (run % (sizeof(reg_memory) - sizeof(data)));
-    for (unsigned i = 0; i < sizeof(data); i += 4) {
+static void random_fill(uint8_t *buf, uint16_t len)
+{
+    for (uint16_t i = 0; i < len; i += 4) {
         uint32_t r;
         HAL_RNG_GenerateRandomNumber(&hrng, &r);
-        memcpy(&data[i], &r, 4);
+        memcpy(&buf[i], &r, len - i < 4 ? len - i : 4);
     }
-    mem_write(0x1000 + offset, data, sizeof(data));
+}
+
+static const char *test_name;
+static bool test_ok;
+
+#define EXPECT(c) do { \
+    if (!(c)) { \
+        printf("  %s: line %d: %s\n", test_name, __LINE__, #c); \
+        test_ok = false; \
+    } \
+} while (0)
+
+#define EXPECT_HAL(x) EXPECT((x) == HAL_OK)
+
+static void test_id_burst(void)
+{
+    uint8_t buf[3] = { 0 };
+    EXPECT_HAL(mem_read(0x0000, buf, 3));
+    EXPECT(buf[0] == 0x5a && buf[1] == 0x01 && buf[2] == 0x02);
+}
+
+static void test_continue_read(void)
+{
+    /* the byte prefetched for the NACKed read must not be skipped */
+    uint8_t buf[2] = { 0 };
+    EXPECT_HAL(mem_read(0x0000, buf, 1));
+    EXPECT(buf[0] == 0x5a);
+    EXPECT_HAL(cur_read(buf, 2));
+    EXPECT(buf[0] == 0x01 && buf[1] == 0x02);
+}
+
+static void test_ctrl(void)
+{
+    static uint8_t value;
+    uint32_t writes = ctrl_writes;
+    uint8_t buf = ++value;
+
+    EXPECT_HAL(mem_write(0x0010, &buf, 1));
+    EXPECT(reg_ctrl == value);
+    EXPECT(ctrl_writes == writes + 1);
+    buf = 0;
+    EXPECT_HAL(mem_read(0x0010, &buf, 1));
+    EXPECT(buf == value);
+}
+
+static void test_uptime(void)
+{
+    uint32_t t1 = 0, t2 = 0;
+    EXPECT_HAL(mem_read(0x0020, (uint8_t*) &t1, 4));
+    HAL_Delay(2);
+    EXPECT_HAL(mem_read(0x0020, (uint8_t*) &t2, 4));
+    EXPECT(t2 >= t1 + 2 && t2 <= uwTick);
+}
+
+static void test_fifo_read(void)
+{
+    /* consecutive reads must not lose or repeat bytes */
+    uint8_t a[3] = { 0 }, b[4] = { 0 };
+    EXPECT_HAL(mem_read(0x0030, a, 3));
+    EXPECT_HAL(mem_read(0x0030, b, 4));
+    EXPECT((uint8_t) (a[1] - a[0]) == 1 && (uint8_t) (a[2] - a[1]) == 1);
+    EXPECT((uint8_t) (b[0] - a[2]) == 1);
+    EXPECT((uint8_t) (b[3] - b[0]) == 3);
+}
+
+static void test_fifo_write(void)
+{
+    uint8_t data[5];
+    random_fill(data, sizeof(data));
+    fifo_in_count = 0;
+    EXPECT_HAL(mem_write(0x0040, data, sizeof(data)));
+    EXPECT(fifo_in_count == sizeof(data));
+    EXPECT(memcmp(fifo_in, data, sizeof(data)) == 0);
+}
+
+static void test_cmd(void)
+{
+    uint8_t data[4];
+    uint32_t calls = cmd_calls;
+    random_fill(data, sizeof(data));
+    EXPECT_HAL(mem_write(0x0050, data, sizeof(data)));
+    EXPECT(cmd_calls == calls + 1);
+    EXPECT(memcmp(cmd_value, data, sizeof(data)) == 0);
+}
+
+static void test_le32(void)
+{
+    uint8_t data[4] = { 0x11, 0x22, 0x33, 0x44 }, buf[4] = { 0 };
+    EXPECT_HAL(mem_write(0x0060, data, 4));
+    EXPECT(reg_le32 == 0x44332211);
+    EXPECT_HAL(mem_read(0x0060, buf, 4));
+    EXPECT(memcmp(buf, data, 4) == 0);
+}
+
+static void test_be32(void)
+{
+    uint8_t data[4] = { 0x11, 0x22, 0x33, 0x44 }, buf[4] = { 0 };
+    EXPECT_HAL(mem_write(0x0064, data, 4));
+    EXPECT(reg_be32 == 0x11223344);
+    EXPECT_HAL(mem_read(0x0064, buf, 4));
+    EXPECT(memcmp(buf, data, 4) == 0);
+}
+
+static void test_partial(void)
+{
+    uint8_t b = 0xaa;
+    reg_le32 = 0x44332211;
+    reg_be32 = 0x11223344;
+    EXPECT_HAL(mem_write(0x0062, &b, 1));
+    EXPECT(reg_le32 == 0x44aa2211);
+    EXPECT_HAL(mem_write(0x0065, &b, 1));
+    EXPECT(reg_be32 == 0x11aa3344);
+}
+
+static void test_cross_write(void)
+{
+    /* one burst across both 32 bit registers */
+    uint8_t data[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, buf[8] = { 0 };
+    EXPECT_HAL(mem_write(0x0060, data, 8));
+    EXPECT(reg_le32 == 0x04030201 && reg_be32 == 0x05060708);
+    EXPECT_HAL(mem_read(0x0060, buf, 8));
+    EXPECT(memcmp(buf, data, 8) == 0);
+}
+
+static void test_memory_block(void)
+{
+    static uint8_t run;
+    uint8_t data[32], buf[32] = { 0 };
+    uint16_t offset = (uint16_t) ((++run * 7) % (sizeof(reg_memory) - sizeof(data)));
+    uint32_t writes = memory_writes;
+
+    random_fill(data, sizeof(data));
+    EXPECT_HAL(mem_write(0x1000 + offset, data, sizeof(data)));
+    EXPECT(memory_writes == writes + 1);
+    EXPECT(memory_write_off == offset && memory_write_len == sizeof(data));
+    EXPECT(memcmp(&reg_memory[offset], data, sizeof(data)) == 0);
+    EXPECT_HAL(mem_read(0x1000 + offset, buf, sizeof(buf)));
+    EXPECT(memcmp(buf, data, sizeof(data)) == 0);
+}
+
+static void test_memory_full(void)
+{
+    static uint8_t data[256], buf[256];
+    random_fill(data, sizeof(data));
     memset(buf, 0, sizeof(buf));
-    mem_read(0x1000 + offset, buf, sizeof(buf));
-    if (memcmp(buf, data, sizeof(data)) != 0) {
-        printf("test: memory mismatch at 0x%04x\n", 0x1000 + offset);
-        ok = 0;
+    EXPECT_HAL(mem_write(0x1000, data, sizeof(data)));
+    EXPECT(memory_write_off == 0 && memory_write_len == sizeof(data));
+    EXPECT_HAL(mem_read(0x1000, buf, sizeof(buf)));
+    EXPECT(memcmp(buf, data, sizeof(data)) == 0);
+}
+
+static void test_memory_end(void)
+{
+    /* reading past the end of the region gives fill */
+    uint8_t buf[4] = { 0 };
+    reg_memory[254] = 0x12;
+    reg_memory[255] = 0x34;
+    EXPECT_HAL(mem_read(0x10fe, buf, 4));
+    EXPECT(buf[0] == 0x12 && buf[1] == 0x34 && buf[2] == 0xff && buf[3] == 0xff);
+}
+
+static void test_gap(void)
+{
+    uint8_t buf[2] = { 0 };
+    EXPECT_HAL(mem_read(0x0003, buf, 2));
+    EXPECT(buf[0] == 0xff && buf[1] == 0xff);
+}
+
+static void test_ro_write(void)
+{
+    uint8_t b = 0x00;
+    uint32_t errors = slave_errors(&slave);
+    EXPECT_HAL(mem_write(0x0000, &b, 1));
+    EXPECT(slave_errors(&slave) > errors);
+    EXPECT_HAL(mem_read(0x0000, &b, 1));
+    EXPECT(b == 0x5a);
+}
+
+static void test_wo_read(void)
+{
+    uint8_t buf[2] = { 0 };
+    uint32_t errors = slave_errors(&slave);
+    EXPECT_HAL(mem_read(0x0050, buf, 2));
+    EXPECT(buf[0] == 0xff && buf[1] == 0xff);
+    EXPECT(slave_errors(&slave) > errors);
+}
+
+static const struct {
+    const char *name;
+    void (*fn)(void);
+    bool expect_errors;     /* negative test: slave error count goes up */
+} tests[] = {
+    { "id_burst", test_id_burst, false },
+    { "continue_read", test_continue_read, false },
+    { "ctrl", test_ctrl, false },
+    { "uptime", test_uptime, false },
+    { "fifo_read", test_fifo_read, false },
+    { "fifo_write", test_fifo_write, false },
+    { "cmd", test_cmd, false },
+    { "le32", test_le32, false },
+    { "be32", test_be32, false },
+    { "partial", test_partial, false },
+    { "cross_write", test_cross_write, false },
+    { "memory_block", test_memory_block, false },
+    { "memory_full", test_memory_full, false },
+    { "memory_end", test_memory_end, false },
+    { "gap", test_gap, false },
+    { "ro_write", test_ro_write, true },
+    { "wo_read", test_wo_read, true },
+};
+
+static void master_test(void)
+{
+    static uint32_t run, total_failed;
+    unsigned passed = 0, count = sizeof(tests) / sizeof(tests[0]);
+    uint8_t b;
+
+    ++run;
+    if (mem_read(0x0000, &b, 1) != HAL_OK) {
+        printf("run %lu: no answer from slave 0x%02x\n", run, SLAVE_ADDR);
+        return;
     }
 
-    printf("test %u: %s uptime %lu ctrl writes %lu memory writes %lu errors %lu\n",
-            run, ok ? "OK" : "FAIL", uptime, ctrl_writes, memory_writes, slave_errors(&slave));
+    uint32_t start = uwTick;
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t errors = slave_errors(&slave);
+        test_name = tests[i].name;
+        test_ok = true;
+        tests[i].fn();
+        if (!tests[i].expect_errors && slave_errors(&slave) != errors) {
+            printf("  %s: unexpected slave errors (%lu)\n", test_name, slave_errors(&slave) - errors);
+            test_ok = false;
+        }
+        if (test_ok) {
+            ++passed;
+        }
+    }
+    total_failed += count - passed;
+
+    printf("run %lu: %u/%u passed in %lu ms (failed total %lu)\n",
+            run, passed, count, uwTick - start, total_failed);
 }
 
 /* USER CODE END 4 */

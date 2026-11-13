@@ -275,11 +275,231 @@ static void test_map8(void)
     CHECK(buf[0] == 2 && buf[1] == 3);
 }
 
+/* --- more edge cases ---------------------------------------------------- */
+
+static void test_init_params(void)
+{
+    static uint8_t three[3];
+    static uint8_t mem[8];
+    static const slave_reg_t be_odd[] = {
+        SLAVE_REG_VAR(0x00, three, SLAVE_RW | SLAVE_BE),
+    };
+    static const slave_reg_t mem_noinc[] = {
+        SLAVE_REG_MEM(0x00, mem, SLAVE_RW | SLAVE_NOINC, NULL),
+    };
+    static const slave_reg_t no_source[] = {
+        SLAVE_REG_FN(0x00, 2, NULL, NULL, SLAVE_RW),
+    };
+    static const slave_reg_t zero_size[] = {
+        SLAVE_REG_FN(0x00, 0, fifo_read, NULL, SLAVE_RO),
+    };
+    static const slave_reg_t mem_only[] = {
+        SLAVE_REG_MEM(0x00, mem, SLAVE_RW, NULL),
+    };
+    slave_t s;
+    slave_config_t c = { .addr_width = 1, .shadow = shadow, .shadow_size = sizeof(shadow) };
+
+    c.regs = be_odd; c.reg_count = 1;
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_PARAM);
+    c.regs = mem_noinc;
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_PARAM);
+    c.regs = no_source;
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_PARAM);
+    c.regs = zero_size;
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_PARAM);
+    c.addr_width = 3; c.regs = mem_only;
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_PARAM);
+
+    /* memory regions need no shadow buffer, other registers do */
+    c.addr_width = 1; c.shadow = NULL; c.shadow_size = 0;
+    CHECK(slave_init(&s, &c) == SLAVE_OK);
+    c.regs = be_odd;
+    CHECK(slave_init(&s, &c) == SLAVE_ERR_PARAM);
+
+    /* empty map is fine, everything reads as fill */
+    c.regs = NULL; c.reg_count = 0;
+    CHECK(slave_init(&s, &c) == SLAVE_OK);
+}
+
+static uint32_t be32;
+static uint8_t fifo_in[8];
+static uint8_t fifo_in_count;
+static int cmd_calls;
+static uint8_t cmd_buf[4];
+static uint16_t cmd_off, cmd_len;
+static int fail_reads;
+
+static int fifo_write(slave_t *s, const slave_reg_t *reg, uint16_t off, const uint8_t *buf, uint16_t len)
+{
+    (void)s; (void)reg; (void)off;
+    for (uint16_t i = 0; i < len && fifo_in_count < sizeof(fifo_in); ++i) {
+        fifo_in[fifo_in_count++] = buf[i];
+    }
+    return 0;
+}
+
+static int cmd_write(slave_t *s, const slave_reg_t *reg, uint16_t off, const uint8_t *buf, uint16_t len)
+{
+    (void)s; (void)reg;
+    memcpy(&cmd_buf[off], buf, len);
+    cmd_off = off;
+    cmd_len = len;
+    ++cmd_calls;
+    return 0;
+}
+
+static int failing_read(slave_t *s, const slave_reg_t *reg, uint16_t off, uint8_t *buf, uint16_t len)
+{
+    (void)s; (void)reg; (void)off; (void)buf; (void)len;
+    ++fail_reads;
+    return -1;
+}
+
+static uint8_t top_mem[4];
+
+static void test_edge_cases(void)
+{
+    static const slave_reg_t map[] = {
+        SLAVE_REG_VAR(0x0000, be32, SLAVE_RW | SLAVE_BE),
+        SLAVE_REG_FN(0x0010, 1, NULL, fifo_write, SLAVE_WO | SLAVE_NOINC),
+        SLAVE_REG_FN(0x0020, 4, NULL, cmd_write, SLAVE_WO),
+        SLAVE_REG_FN(0x0030, 2, failing_read, NULL, SLAVE_RO),
+        SLAVE_REG_MEM(0xfffc, top_mem, SLAVE_RW, mem_written),
+    };
+    static const slave_config_t cfg = {
+        .regs = map,
+        .reg_count = sizeof(map) / sizeof(map[0]),
+        .addr_width = 2,
+        .fill = 0xee,
+        .shadow = shadow,
+        .shadow_size = sizeof(shadow),
+    };
+    uint8_t buf[8];
+
+    CHECK(slave_init(&core, &cfg) == SLAVE_OK);
+    slave_i2c_init(&i2c, &core);
+
+    /* big endian: partial write keeps the other bytes */
+    be32 = 0x11223344;
+    uint8_t b = 0xaa;
+    mem_write(0x0001, &b, 1);
+    CHECK(be32 == 0x11aa3344);
+    mem_read(0x0000, buf, 4);
+    CHECK(buf[0] == 0x11 && buf[1] == 0xaa && buf[2] == 0x33 && buf[3] == 0x44);
+
+    /* fifo write: every byte reaches the function, address stays */
+    uint8_t in[5] = { 1, 2, 3, 4, 5 };
+    mem_write(0x0010, in, 5);
+    CHECK(fifo_in_count == 5 && memcmp(fifo_in, in, 5) == 0);
+    CHECK(slave_get_addr(&core) == 0x0010);
+
+    /* write only register: one call with the whole register */
+    uint8_t cmd[4] = { 0xc0, 0xc1, 0xc2, 0xc3 };
+    mem_write(0x0020, cmd, 4);
+    CHECK(cmd_calls == 1 && cmd_off == 0 && cmd_len == 4 && memcmp(cmd_buf, cmd, 4) == 0);
+
+    /* partial write to a function register: only the bytes written */
+    cmd_calls = 0;
+    mem_write(0x0022, cmd, 1);
+    CHECK(cmd_calls == 1 && cmd_off == 2 && cmd_len == 1);
+
+    /* reading a write only register gives fill and counts errors */
+    uint32_t e = slave_errors(&core);
+    mem_read(0x0020, buf, 2);
+    CHECK(buf[0] == 0xee && buf[1] == 0xee);
+    CHECK(slave_errors(&core) > e);
+
+    /* failing read function gives fill */
+    e = slave_errors(&core);
+    mem_read(0x0030, buf, 2);
+    CHECK(buf[0] == 0xee && buf[1] == 0xee && fail_reads == 1);
+    CHECK(slave_errors(&core) == e + 1);
+
+    /* region at the very top of the address space, pointer wraps to 0 */
+    memset(top_mem, 0, sizeof(top_mem));
+    mem_notified = 0;
+    uint8_t top[4] = { 0xd0, 0xd1, 0xd2, 0xd3 };
+    mem_write(0xfffe, top, 2);
+    CHECK(top_mem[2] == 0xd0 && top_mem[3] == 0xd1);
+    CHECK(mem_notified == 1 && mem_notify_off == 2 && mem_notify_len == 2);
+    be32 = 0x01020304;
+    mem_read(0xffff, buf, 3);
+    CHECK(buf[0] == 0xd1 && buf[1] == 0x01 && buf[2] == 0x02);
+
+    /* write then read in one transaction without new address (Sr + R) */
+    send_reg(0x0000);
+    slave_i2c_on_rx(&i2c, 0x55);
+    slave_i2c_on_start(&i2c, true);
+    buf[0] = slave_i2c_on_tx(&i2c);
+    (void)slave_i2c_on_tx(&i2c);
+    slave_i2c_on_stop(&i2c, 1);
+    CHECK(be32 == 0x55020304 && buf[0] == 0x02);
+
+    /* incomplete register address (1 of 2 bytes) is ignored */
+    slave_set_addr(&core, 0x0000);
+    slave_i2c_on_start(&i2c, false);
+    slave_i2c_on_rx(&i2c, 0x00);
+    slave_i2c_on_stop(&i2c, 0);
+    CHECK(slave_get_addr(&core) == 0x0000);
+
+    /* bus error during a memory write still reports what changed */
+    mem_notified = 0;
+    send_reg(0xfffc);
+    slave_i2c_on_rx(&i2c, 0x99);
+    slave_i2c_on_error(&i2c);
+    CHECK(top_mem[0] == 0x99 && mem_notified == 1 && mem_notify_off == 0 && mem_notify_len == 1);
+}
+
+/* application side value changes are seen by the next read, not mid read */
+static void test_snapshot(void)
+{
+    static uint32_t value;
+    static const slave_reg_t map[] = {
+        SLAVE_REG_VAR(0x00, value, SLAVE_RW),
+    };
+    static const slave_config_t cfg = {
+        .regs = map, .reg_count = 1, .addr_width = 1,
+        .shadow = shadow, .shadow_size = sizeof(shadow),
+    };
+    uint8_t buf[4];
+
+    CHECK(slave_init(&core, &cfg) == SLAVE_OK);
+    slave_i2c_init(&i2c, &core);
+
+    value = 0x000000ff;
+    send_reg(0x00);
+    slave_i2c_on_start(&i2c, true);
+    buf[0] = slave_i2c_on_tx(&i2c);
+    value = 0x01020300;            /* changes while the master reads */
+    buf[1] = slave_i2c_on_tx(&i2c);
+    buf[2] = slave_i2c_on_tx(&i2c);
+    buf[3] = slave_i2c_on_tx(&i2c);
+    slave_i2c_on_stop(&i2c, 0);
+    CHECK(buf[0] == 0xff && buf[1] == 0 && buf[2] == 0 && buf[3] == 0);
+
+    mem_read(0x00, buf, 4);
+    CHECK(buf[0] == 0x00 && buf[1] == 0x03 && buf[2] == 0x02 && buf[3] == 0x01);
+
+    /* a write is only visible to the application once complete */
+    value = 0;
+    send_reg(0x00);
+    slave_i2c_on_rx(&i2c, 0x11);
+    slave_i2c_on_rx(&i2c, 0x22);
+    CHECK(value == 0);
+    slave_i2c_on_rx(&i2c, 0x33);
+    slave_i2c_on_rx(&i2c, 0x44);
+    CHECK(value == 0x44332211);
+    slave_i2c_on_stop(&i2c, 0);
+}
+
 int main(void)
 {
     test_init_checks();
+    test_init_params();
     test_map16();
     test_map8();
+    test_edge_cases();
+    test_snapshot();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
 }
