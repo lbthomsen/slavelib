@@ -53,3 +53,10 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# Local notes for Claude, not shared
+CLAUDE.local.md
+
+# IDE workspace and build output
+examples/.metadata/
+build/
