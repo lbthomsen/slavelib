@@ -60,3 +60,6 @@ CLAUDE.local.md
 # IDE workspace and build output
 examples/.metadata/
 build/
+
+# Host test binary
+tests/test_slave
