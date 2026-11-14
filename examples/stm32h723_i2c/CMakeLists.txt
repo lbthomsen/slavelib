@@ -62,12 +62,12 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 
 # Add linked libraries
-# Portable slave library (slave -> ../../src)
+# Portable slave library (slave -> ../../src, symlink so CubeIDE can edit it)
 add_subdirectory(slave)
 
 target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
-    slave
+    slave::slave
 
     # Add user defined libraries
 )
