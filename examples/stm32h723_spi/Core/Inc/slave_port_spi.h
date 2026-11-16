@@ -1,0 +1,70 @@
+/*
+ * STM32 HAL port for slave_spi.
+ *
+ * Keeps a HAL_SPI_TransmitReceive_IT() of SLAVE_PORT_SPI_BUF (+ margin) armed
+ * all the time, so the slave is ready before SS goes low. SS is a GPIO
+ * with EXTI on both edges (CubeMX: GPIO_EXTIx, rising/falling, pull-up);
+ * on the rising edge (end of frame) the port stops the transfer, passes
+ * the received bytes to slave_spi_frame() and re-arms with the prepared
+ * transmit buffer. The SPI is configured as full duplex slave, 8 bit,
+ * software NSS.
+ *
+ * The port does NOT define the HAL callbacks. The application forwards
+ * them (in main.c, USER CODE 4):
+ *
+ *   HAL_GPIO_EXTI_Callback    -> slave_port_spi_exti
+ *   HAL_SPI_TxRxCpltCallback  -> slave_port_spi_txrx_cplt
+ *   HAL_SPI_ErrorCallback     -> slave_port_spi_error
+ *
+ * Each returns true if the call belonged to a started slave port.
+ *
+ * Give the SS EXTI a lower priority (higher number) than the SPI
+ * interrupt, so received bytes are always taken before end of frame.
+ */
+#ifndef SLAVE_PORT_SPI_H
+#define SLAVE_PORT_SPI_H
+
+#include "main.h"
+#include <stdbool.h>
+#include "slave_spi.h"
+
+#define SLAVE_PORT_SPI_MAX  4       /* max number of slave ports         */
+#define SLAVE_PORT_SPI_BUF  264     /* max frame length: 256 data + header */
+
+/*
+ * Extra bytes armed beyond SLAVE_PORT_SPI_BUF, >= the SPI FIFO depth
+ * (16 on SPI1-3, 8 on SPI4-6). The HAL keeps the transmit side a FIFO
+ * ahead and only services receive together with transmit (DXP); once all
+ * transmit data is queued, received bytes wait for the end of transfer,
+ * which never comes when the frame is ended by SS. With the margin the
+ * transmit side never runs out inside a frame.
+ */
+#define SLAVE_PORT_SPI_FIFO 16
+
+typedef struct {
+    SPI_HandleTypeDef *hspi;
+    GPIO_TypeDef *ss_port;
+    uint16_t ss_pin;
+    slave_spi_t *slave;
+    uint32_t primask;
+    uint32_t frames;            /* statistics: frames seen          */
+    uint16_t last_count;        /* bytes clocked in the last frame  */
+    uint8_t tx[SLAVE_PORT_SPI_BUF + SLAVE_PORT_SPI_FIFO];
+    uint8_t rx[SLAVE_PORT_SPI_BUF + SLAVE_PORT_SPI_FIFO];
+} slave_port_spi_t;
+
+/* Prepare the first frame and arm the transfer. */
+HAL_StatusTypeDef slave_port_spi_start(slave_port_spi_t *port, SPI_HandleTypeDef *hspi,
+                                       GPIO_TypeDef *ss_port, uint16_t ss_pin,
+                                       slave_spi_t *slave);
+
+/* For slave_config_t.lock / .unlock, ctx = slave_port_spi_t *. */
+void slave_port_spi_lock(void *ctx);
+void slave_port_spi_unlock(void *ctx);
+
+/* Forward from the HAL callbacks, see above. true = handled. */
+bool slave_port_spi_exti(uint16_t pin);
+bool slave_port_spi_txrx_cplt(SPI_HandleTypeDef *hspi);
+bool slave_port_spi_error(SPI_HandleTypeDef *hspi);
+
+#endif /* SLAVE_PORT_SPI_H */
