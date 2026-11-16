@@ -297,16 +297,20 @@ void slave_write_byte(slave_t *s, uint8_t byte)
     advance(s);
 }
 
-void slave_end(slave_t *s, uint8_t unsent)
+void slave_end(slave_t *s, uint16_t unsent)
 {
     bool was_read = s->mode == MODE_READ;
 
     flush(s);
     if (was_read && unsent) {
         if (s->last_noinc) {
-            /* fifo style: the byte is gone from the source, keep it */
-            s->pushback = s->last_byte;
-            s->pushback_valid = true;
+            /* fifo style: the byte is gone from the source, keep one */
+            if (unsent == 1) {
+                s->pushback = s->last_byte;
+                s->pushback_valid = true;
+            } else {
+                ++s->errors;
+            }
         } else {
             s->addr = (uint16_t)((s->addr - unsent) & s->addr_mask);
         }

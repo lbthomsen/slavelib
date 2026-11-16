@@ -63,3 +63,4 @@ build/
 
 # Host test binary
 tests/test_slave
+tests/test_slave_spi

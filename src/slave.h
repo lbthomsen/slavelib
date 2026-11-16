@@ -1,7 +1,7 @@
 /*
  * slave - generic register map slave core
  *
- * Transport independent. A transport layer (slave_i2c, later spi/uart)
+ * Transport independent. A transport layer (slave_i2c, slave_spi, ...)
  * sets the register pointer and moves bytes in and out with
  * slave_read_byte()/slave_write_byte(). The core takes care of the
  * register map: lookup, access rights, auto increment, snapshots of
@@ -142,8 +142,10 @@ void slave_write_byte(slave_t *s, uint8_t byte);
  * End of transaction. Commits pending writes. unsent is the number of
  * bytes fetched with slave_read_byte() that never left the device
  * (transmit prefetch); the register pointer is moved back accordingly.
+ * A fifo (SLAVE_NOINC) register can keep one unsent byte; if more than
+ * one fifo byte was fetched and not sent, they are lost (counted as error).
  */
-void slave_end(slave_t *s, uint8_t unsent);
+void slave_end(slave_t *s, uint16_t unsent);
 
 /* Bus error: drop pending writes. */
 void slave_abort(slave_t *s);
