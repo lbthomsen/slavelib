@@ -70,8 +70,8 @@ static volatile uint32_t ctrl_writes;
 static volatile uint32_t memory_writes;
 static volatile uint16_t memory_write_off, memory_write_len;
 
-static volatile uint8_t fifo_out_next;  /* next byte the read fifo hands out */
-static uint8_t fifo_in[16];             /* bytes written to the write fifo */
+static volatile uint8_t fifo_out_next; /* next byte the read fifo hands out */
+static uint8_t fifo_in[16]; /* bytes written to the write fifo */
 static volatile uint8_t fifo_in_count;
 
 static uint8_t cmd_value[4];
@@ -146,28 +146,28 @@ static int cmd_write(slave_t *s, const slave_reg_t *reg, uint16_t offset, const 
 }
 
 static const slave_reg_t slave_map[] = {
-    SLAVE_REG_VAR(0x0000, reg_who_am_i, SLAVE_RO),
-    SLAVE_REG_VAR(0x0001, reg_version, SLAVE_RO | SLAVE_BE),
-    SLAVE_REG_VAR_NOTIFY(0x0010, reg_ctrl, SLAVE_RW, ctrl_written),
-    SLAVE_REG_FN(0x0020, 4, uptime_read, NULL, SLAVE_RO),
-    SLAVE_REG_FN(0x0030, 1, fifo_out_read, NULL, SLAVE_RO | SLAVE_NOINC),
-    SLAVE_REG_FN(0x0040, 1, NULL, fifo_in_write, SLAVE_WO | SLAVE_NOINC),
-    SLAVE_REG_FN(0x0050, 4, NULL, cmd_write, SLAVE_WO),
-    SLAVE_REG_VAR(0x0060, reg_le32, SLAVE_RW),
-    SLAVE_REG_VAR(0x0064, reg_be32, SLAVE_RW | SLAVE_BE),
-    SLAVE_REG_MEM(0x1000, reg_memory, SLAVE_RW, memory_written),
+SLAVE_REG_VAR(0x0000, reg_who_am_i, SLAVE_RO),
+SLAVE_REG_VAR(0x0001, reg_version, SLAVE_RO | SLAVE_BE),
+SLAVE_REG_VAR_NOTIFY(0x0010, reg_ctrl, SLAVE_RW, ctrl_written),
+SLAVE_REG_FN(0x0020, 4, uptime_read, NULL, SLAVE_RO),
+SLAVE_REG_FN(0x0030, 1, fifo_out_read, NULL, SLAVE_RO | SLAVE_NOINC),
+SLAVE_REG_FN(0x0040, 1, NULL, fifo_in_write, SLAVE_WO | SLAVE_NOINC),
+SLAVE_REG_FN(0x0050, 4, NULL, cmd_write, SLAVE_WO),
+SLAVE_REG_VAR(0x0060, reg_le32, SLAVE_RW),
+SLAVE_REG_VAR(0x0064, reg_be32, SLAVE_RW | SLAVE_BE),
+SLAVE_REG_MEM(0x1000, reg_memory, SLAVE_RW, memory_written),
 };
 
 static const slave_config_t slave_config = {
-    .regs = slave_map,
-    .reg_count = sizeof(slave_map) / sizeof(slave_map[0]),
-    .addr_width = 2,
-    .fill = 0xff,
-    .shadow = slave_shadow,
-    .shadow_size = sizeof(slave_shadow),
-    .lock = slave_port_i2c_lock,
-    .unlock = slave_port_i2c_unlock,
-    .ctx = &slave_port,
+        .regs = slave_map,
+        .reg_count = sizeof(slave_map) / sizeof(slave_map[0]),
+        .addr_width = 2,
+        .fill = 0xff,
+        .shadow = slave_shadow,
+        .shadow_size = sizeof(slave_shadow),
+        .lock = slave_port_i2c_lock,
+        .unlock = slave_port_i2c_unlock,
+        .ctx = &slave_port,
 };
 
 /* USER CODE END 0 */
@@ -655,9 +655,9 @@ static void test_ctrl(void)
 static void test_uptime(void)
 {
     uint32_t t1 = 0, t2 = 0;
-    EXPECT_HAL(mem_read(0x0020, (uint8_t*) &t1, 4));
+    EXPECT_HAL(mem_read(0x0020, (uint8_t* ) &t1, 4));
     HAL_Delay(2);
-    EXPECT_HAL(mem_read(0x0020, (uint8_t*) &t2, 4));
+    EXPECT_HAL(mem_read(0x0020, (uint8_t* ) &t2, 4));
     EXPECT(t2 >= t1 + 2 && t2 <= uwTick);
 }
 
@@ -667,9 +667,9 @@ static void test_fifo_read(void)
     uint8_t a[3] = { 0 }, b[4] = { 0 };
     EXPECT_HAL(mem_read(0x0030, a, 3));
     EXPECT_HAL(mem_read(0x0030, b, 4));
-    EXPECT((uint8_t) (a[1] - a[0]) == 1 && (uint8_t) (a[2] - a[1]) == 1);
-    EXPECT((uint8_t) (b[0] - a[2]) == 1);
-    EXPECT((uint8_t) (b[3] - b[0]) == 3);
+    EXPECT((uint8_t ) (a[1] - a[0]) == 1 && (uint8_t ) (a[2] - a[1]) == 1);
+    EXPECT((uint8_t ) (b[0] - a[2]) == 1);
+    EXPECT((uint8_t ) (b[3] - b[0]) == 3);
 }
 
 static void test_fifo_write(void)
@@ -797,25 +797,25 @@ static void test_wo_read(void)
 static const struct {
     const char *name;
     void (*fn)(void);
-    bool expect_errors;     /* negative test: slave error count goes up */
+    bool expect_errors; /* negative test: slave error count goes up */
 } tests[] = {
-    { "id_burst", test_id_burst, false },
-    { "continue_read", test_continue_read, false },
-    { "ctrl", test_ctrl, false },
-    { "uptime", test_uptime, false },
-    { "fifo_read", test_fifo_read, false },
-    { "fifo_write", test_fifo_write, false },
-    { "cmd", test_cmd, false },
-    { "le32", test_le32, false },
-    { "be32", test_be32, false },
-    { "partial", test_partial, false },
-    { "cross_write", test_cross_write, false },
-    { "memory_block", test_memory_block, false },
-    { "memory_full", test_memory_full, false },
-    { "memory_end", test_memory_end, false },
-    { "gap", test_gap, false },
-    { "ro_write", test_ro_write, true },
-    { "wo_read", test_wo_read, true },
+        { "id_burst", test_id_burst, false },
+        { "continue_read", test_continue_read, false },
+        { "ctrl", test_ctrl, false },
+        { "uptime", test_uptime, false },
+        { "fifo_read", test_fifo_read, false },
+        { "fifo_write", test_fifo_write, false },
+        { "cmd", test_cmd, false },
+        { "le32", test_le32, false },
+        { "be32", test_be32, false },
+        { "partial", test_partial, false },
+        { "cross_write", test_cross_write, false },
+        { "memory_block", test_memory_block, false },
+        { "memory_full", test_memory_full, false },
+        { "memory_end", test_memory_end, false },
+        { "gap", test_gap, false },
+        { "ro_write", test_ro_write, true },
+        { "wo_read", test_wo_read, true },
 };
 
 static void master_test(void)
@@ -848,6 +848,45 @@ static void master_test(void)
 
     printf("run %lu: %u/%u passed in %lu ms (failed total %lu)\n",
             run, passed, count, uwTick - start, total_failed);
+}
+
+/*
+ * HAL I2C callbacks. Calls for the slave port's handle are forwarded to it
+ * (return true = handled). Other I2C peripherals could be handled below.
+ */
+void HAL_I2C_AddrCallback(I2C_HandleTypeDef *hi2c, uint8_t direction, uint16_t addr_match)
+{
+    if (slave_port_i2c_addr(hi2c, direction, addr_match)) {
+        return;
+    }
+}
+
+void HAL_I2C_SlaveRxCpltCallback(I2C_HandleTypeDef *hi2c)
+{
+    if (slave_port_i2c_rx_cplt(hi2c)) {
+        return;
+    }
+}
+
+void HAL_I2C_SlaveTxCpltCallback(I2C_HandleTypeDef *hi2c)
+{
+    if (slave_port_i2c_tx_cplt(hi2c)) {
+        return;
+    }
+}
+
+void HAL_I2C_ListenCpltCallback(I2C_HandleTypeDef *hi2c)
+{
+    if (slave_port_i2c_listen_cplt(hi2c)) {
+        return;
+    }
+}
+
+void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
+{
+    if (slave_port_i2c_error(hi2c)) {
+        return;
+    }
 }
 
 /* USER CODE END 4 */

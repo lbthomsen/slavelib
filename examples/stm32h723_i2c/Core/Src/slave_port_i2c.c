@@ -60,15 +60,15 @@ void slave_port_i2c_unlock(void *ctx)
     __set_PRIMASK(port->primask);
 }
 
-/* --- HAL callbacks ------------------------------------------------------ */
+/* --- called from the application's HAL callbacks ----------------------- */
 
-void HAL_I2C_AddrCallback(I2C_HandleTypeDef *hi2c, uint8_t direction, uint16_t addr_match)
+bool slave_port_i2c_addr(I2C_HandleTypeDef *hi2c, uint8_t direction, uint16_t addr_match)
 {
     slave_port_i2c_t *port = find_port(hi2c);
     (void)addr_match;
 
     if (!port) {
-        return;
+        return false;
     }
 
     /* direction is seen from the master: RECEIVE = master reads */
@@ -82,14 +82,15 @@ void HAL_I2C_AddrCallback(I2C_HandleTypeDef *hi2c, uint8_t direction, uint16_t a
     } else {
         HAL_I2C_Slave_Seq_Receive_IT(hi2c, &port->rx_byte, 1, I2C_NEXT_FRAME);
     }
+    return true;
 }
 
-void HAL_I2C_SlaveRxCpltCallback(I2C_HandleTypeDef *hi2c)
+bool slave_port_i2c_rx_cplt(I2C_HandleTypeDef *hi2c)
 {
     slave_port_i2c_t *port = find_port(hi2c);
 
     if (!port) {
-        return;
+        return false;
     }
     slave_i2c_on_rx(port->slave, port->rx_byte);
 
@@ -97,14 +98,15 @@ void HAL_I2C_SlaveRxCpltCallback(I2C_HandleTypeDef *hi2c)
     if (__HAL_I2C_GET_FLAG(hi2c, I2C_FLAG_BUSY)) {
         HAL_I2C_Slave_Seq_Receive_IT(hi2c, &port->rx_byte, 1, I2C_NEXT_FRAME);
     }
+    return true;
 }
 
-void HAL_I2C_SlaveTxCpltCallback(I2C_HandleTypeDef *hi2c)
+bool slave_port_i2c_tx_cplt(I2C_HandleTypeDef *hi2c)
 {
     slave_port_i2c_t *port = find_port(hi2c);
 
     if (!port) {
-        return;
+        return false;
     }
 
     if (__HAL_I2C_GET_FLAG(hi2c, I2C_FLAG_TXIS)) {
@@ -118,26 +120,28 @@ void HAL_I2C_SlaveTxCpltCallback(I2C_HandleTypeDef *hi2c)
          */
         port->unsent = 1;
     }
+    return true;
 }
 
-void HAL_I2C_ListenCpltCallback(I2C_HandleTypeDef *hi2c)
+bool slave_port_i2c_listen_cplt(I2C_HandleTypeDef *hi2c)
 {
     slave_port_i2c_t *port = find_port(hi2c);
 
     if (!port) {
-        return;
+        return false;
     }
     slave_i2c_on_stop(port->slave, port->unsent);
     port->unsent = 0;
     HAL_I2C_EnableListen_IT(hi2c);
+    return true;
 }
 
-void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
+bool slave_port_i2c_error(I2C_HandleTypeDef *hi2c)
 {
     slave_port_i2c_t *port = find_port(hi2c);
 
     if (!port) {
-        return;
+        return false;
     }
 
     /*
@@ -151,4 +155,5 @@ void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
     if (HAL_I2C_GetState(hi2c) == HAL_I2C_STATE_READY) {
         HAL_I2C_EnableListen_IT(hi2c);
     }
+    return true;
 }
