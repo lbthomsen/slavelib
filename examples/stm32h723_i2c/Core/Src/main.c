@@ -191,6 +191,9 @@ int main(void)
     /* Enable I-Cache---------------------------------------------------------*/
     SCB_EnableICache();
 
+    /* Enable D-Cache---------------------------------------------------------*/
+    SCB_EnableDCache();
+
     /* MCU Configuration--------------------------------------------------------*/
 
     /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
@@ -222,6 +225,7 @@ int main(void)
         printf("slave_init failed: %d\n", status);
         Error_Handler();
     }
+
     slave_i2c_init(&slave_i2c, &slave);
     if (slave_port_i2c_start(&slave_port, &hi2c4, &slave_i2c, SLAVE_ADDR) != HAL_OK) {
         printf("slave_port_i2c_start failed\n");
