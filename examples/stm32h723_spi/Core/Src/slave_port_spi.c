@@ -17,10 +17,46 @@ static slave_port_spi_t *find_port(SPI_HandleTypeDef *hspi)
     return NULL;
 }
 
+/* Cache maintenance for the DMA buffers (no-op without a D-cache). */
+static void cache_clean(void *p, uint32_t n)
+{
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+    SCB_CleanDCache_by_Addr((uint32_t*) p, (int32_t) n);
+#else
+    (void) p; (void) n;
+#endif
+}
+
+static void cache_invalidate(void *p, uint32_t n)
+{
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+    SCB_InvalidateDCache_by_Addr((uint32_t*) p, (int32_t) n);
+#else
+    (void) p; (void) n;
+#endif
+}
+
+/* Can the DMA reach this address? On the H7, DMA1/2 can't reach DTCM. */
+static bool dma_reachable(const void *p)
+{
+#if defined(D1_DTCMRAM_BASE)
+    uint32_t a = (uint32_t) p;
+    return !(a >= D1_DTCMRAM_BASE && a < D1_DTCMRAM_BASE + 0x20000UL);
+#else
+    (void) p;
+    return true;
+#endif
+}
+
 static HAL_StatusTypeDef arm(slave_port_spi_t *port)
 {
+    if (port->dma) {
+        cache_clean(port->tx, SLAVE_PORT_SPI_XFER);
+        return HAL_SPI_TransmitReceive_DMA(port->hspi, port->tx, port->rx,
+                                           SLAVE_PORT_SPI_XFER);
+    }
     return HAL_SPI_TransmitReceive_IT(port->hspi, port->tx, port->rx,
-                                      SLAVE_PORT_SPI_BUF + SLAVE_PORT_SPI_FIFO);
+                                      SLAVE_PORT_SPI_XFER);
 }
 
 HAL_StatusTypeDef slave_port_spi_start(slave_port_spi_t *port, SPI_HandleTypeDef *hspi,
@@ -42,6 +78,12 @@ HAL_StatusTypeDef slave_port_spi_start(slave_port_spi_t *port, SPI_HandleTypeDef
     port->ss_port = ss_port;
     port->ss_pin = ss_pin;
     port->slave = slave;
+    port->dma = hspi->hdmarx != NULL && hspi->hdmatx != NULL;
+    port->frames = 0;
+    port->last_count = 0;
+    if (port->dma && !dma_reachable(port)) {
+        return HAL_ERROR;
+    }
     ports[slot] = port;
 
     /* the margin after the buffer is never written by the protocol layer */
@@ -70,17 +112,28 @@ static void frame_end(slave_port_spi_t *port)
     SPI_HandleTypeDef *hspi = port->hspi;
     uint16_t count;
 
-    if (hspi->State == HAL_SPI_STATE_BUSY_TX_RX) {
-        /* take bytes still waiting in the receive fifo */
-        for (int i = 0; i < SLAVE_PORT_SPI_BUF && __HAL_SPI_GET_FLAG(hspi, SPI_FLAG_RXP)
-                && hspi->State == HAL_SPI_STATE_BUSY_TX_RX; ++i) {
-            HAL_SPI_IRQHandler(hspi);
+    if (port->dma) {
+        /* let the DMA take what is left in the receive fifo */
+        for (int i = 0; i < 1000 && __HAL_SPI_GET_FLAG(hspi, SPI_FLAG_RXP); ++i) {
         }
-    }
-    /* read the count before the abort, which clears it */
-    count = (uint16_t)(hspi->RxXferSize - hspi->RxXferCount);
-    if (hspi->State != HAL_SPI_STATE_READY) {
-        HAL_SPI_Abort(hspi);
+        count = (uint16_t)(SLAVE_PORT_SPI_XFER - __HAL_DMA_GET_COUNTER(hspi->hdmarx));
+        if (hspi->State != HAL_SPI_STATE_READY) {
+            HAL_SPI_Abort(hspi);
+        }
+        cache_invalidate(port->rx, SLAVE_PORT_SPI_XFER);
+    } else {
+        if (hspi->State == HAL_SPI_STATE_BUSY_TX_RX) {
+            /* take bytes still waiting in the receive fifo */
+            for (int i = 0; i < SLAVE_PORT_SPI_BUF && __HAL_SPI_GET_FLAG(hspi, SPI_FLAG_RXP)
+                    && hspi->State == HAL_SPI_STATE_BUSY_TX_RX; ++i) {
+                HAL_SPI_IRQHandler(hspi);
+            }
+        }
+        /* read the count before the abort, which clears it */
+        count = (uint16_t)(hspi->RxXferSize - hspi->RxXferCount);
+        if (hspi->State != HAL_SPI_STATE_READY) {
+            HAL_SPI_Abort(hspi);
+        }
     }
 
     if (count > SLAVE_PORT_SPI_BUF) {
